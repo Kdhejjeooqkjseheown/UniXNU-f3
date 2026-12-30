@@ -6,17 +6,17 @@ on:
       device_repository:
         description: Device repository as owner/name
         required: true
-        default: UniXNU/UniXNU-sheng
+        default: DinnerABC/UniXNU-cheeseburger
       device_ref:
-        description: Device repository ref
+        description: Device repository ref (main or dev/ios16-active)
         required: true
-        default: main
+        default: dev/ios16-active
       defconfig:
         description: Defconfig name (configs/ of the device repository)
         required: true
-        default: sheng_defconfig
+        default: cheeseburger_defconfig
       steps:
-        description: Steps to build (nothing is uploaded except text logs; userdata needs about 16 GB of disk)
+        description: Steps to build (userdata needs about 16 GB of disk)
         type: choice
         options:
           - kernel
@@ -28,6 +28,10 @@ on:
         description: Xcode version of the macos-26 image (/Applications/Xcode_<version>.app)
         required: true
         default: "26.6"
+      os:
+        description: OS profile (empty uses board.os_profile)
+        required: false
+        default: ios-16.7.16-20H392
       ipsw_url:
         description: IPSW URL (empty uses board.toml)
         required: false
@@ -60,8 +64,6 @@ on:
 permissions:
   contents: read
 
-# One build per device configuration and ref. A dispatch for another device or defconfig runs next to it,
-# and a running build is never cancelled by a later dispatch.
 concurrency:
   group: macos-build-${{ github.ref }}-${{ inputs.device_repository }}-${{ inputs.device_ref }}-${{ inputs.defconfig }}
   cancel-in-progress: false
@@ -77,8 +79,6 @@ defaults:
 
 jobs:
   build:
-    # Pinned: macos-latest moves between images (macos-15 had an Xcode whose clang rejects the warning options the
-    # build passes with -Werror). macos-26 is arm64 and carries the Xcode 26 line the build is developed with.
     runs-on: macos-26
     timeout-minutes: 360
     env:
@@ -87,10 +87,12 @@ jobs:
       UNIXNU_IPSW: ${{ inputs.ipsw_url }}
       DEFCONFIG: ${{ inputs.defconfig }}
       STEPS: ${{ inputs.steps }}
+      UNIXNU_CI_OS: ${{ inputs.os }}
     steps:
       - name: Check out UniXNU
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          submodules: recursive
           persist-credentials: false
 
       - name: Check out the device repository
@@ -99,6 +101,7 @@ jobs:
           repository: ${{ inputs.device_repository }}
           ref: ${{ inputs.device_ref }}
           path: device
+          submodules: recursive
           token: ${{ secrets.UNIXNU_DEVICE_TOKEN || github.token }}
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -113,9 +116,9 @@ jobs:
           GROW_GIB: ${{ inputs.grow_gib }}
           SKIP_SETUP: ${{ inputs.skip_setup }}
         run: |
-          python3 scripts/unixnu/test_boot_template.py
-          # The URLs can carry access tokens and the logs of a public repository are public: read them from the
-          # event payload, never from step environments, and mask them before any later step prints its env.
+          if [ -f scripts/unixnu/test_boot_template.py ]; then
+            python3 scripts/unixnu/test_boot_template.py
+          fi
           trust_cache_url=$(jq -r '.inputs.trust_cache_url // ""' "$GITHUB_EVENT_PATH")
           data_seed_url=$(jq -r '.inputs.data_seed_url // ""' "$GITHUB_EVENT_PATH")
           if [ -n "$trust_cache_url" ]; then echo "::add-mask::$trust_cache_url"; fi
@@ -136,7 +139,11 @@ jobs:
           sys.path.insert(0, 'scripts')
           from unixnu.cli import parser, cmd_defconfig
           from unixnu.config import Context
-          ctx = Context(parser().parse_args(['defconfig', os.environ['DEFCONFIG']]))
+          cli_args = ['defconfig', os.environ['DEFCONFIG']]
+          ci_os = os.environ.get('UNIXNU_CI_OS', '').strip()
+          if ci_os:
+              cli_args += ['--os', ci_os]
+          ctx = Context(parser().parse_args(cli_args))
           cmd_defconfig(ctx)
           board = ctx.board
           name = board.get('board', {}).get('name')
@@ -152,9 +159,6 @@ jobs:
 
       - name: Install host tools
         run: |
-          # cmake and ninja come with the image. Homebrew LLVM is keg-only and stays off PATH: the driver finds it for
-          # the archive builders, and everything else uses Xcode's clang. LLD is a separate formula since LLVM 23;
-          # the payload step links the panic screen with ld.lld.
           brew install llvm lld mtools dtc
           if ! command -v unifdef >/dev/null; then
             brew install unifdef
@@ -193,7 +197,6 @@ jobs:
           if [ -n "$data_seed_url" ]; then
             curl -fsSL --retry 3 "$data_seed_url" -o "$RUNNER_TEMP/data.dbr"
             if [ -n "$GROW_GIB" ]; then
-              # seed-data-grow.py imports drivers/DarwinBoot/Test and keeps its scratch image in build/.
               git submodule update --init --depth 1 drivers/DarwinBoot
               mkdir -p build
               python3 scripts/seed-data-grow.py --gib "$GROW_GIB" "$RUNNER_TEMP/data.dbr" "$RUNNER_TEMP/data-grow.dbr"
@@ -212,21 +215,33 @@ jobs:
       - name: Build kernel
         id: kernel
         env:
-          # prepare-xnu-source.py lists Apple sources through the GitHub API; anonymous calls from hosted runners hit
-          # the shared rate limit (HTTP 403).
           GITHUB_TOKEN: ${{ github.token }}
-        run: ./unixnu build kernel
+        run: |
+          args=()
+          if [ -n "$UNIXNU_CI_OS" ]; then args+=(--os "$UNIXNU_CI_OS"); fi
+          ./unixnu build kernel "${args[@]}"
+
+      - name: Build package (EFI)
+        id: package
+        if: steps.kernel.outcome == 'success'
+        continue-on-error: true
+        run: |
+          args=()
+          if [ -n "$UNIXNU_CI_OS" ]; then args+=(--os "$UNIXNU_CI_OS"); fi
+          ./unixnu build package "${args[@]}"
 
       - name: Build userdata
         id: userdata
-        if: contains(inputs.steps, 'userdata')
+        if: contains(inputs.steps, 'userdata') && steps.kernel.outcome == 'success'
         run: |
-          ./unixnu build userdata
+          args=()
+          if [ -n "$UNIXNU_CI_OS" ]; then args+=(--os "$UNIXNU_CI_OS"); fi
+          ./unixnu build userdata "${args[@]}"
           df -h "$GITHUB_WORKSPACE"
 
       - name: Build payload
         id: payload
-        if: contains(inputs.steps, 'payload')
+        if: contains(inputs.steps, 'payload') && steps.kernel.outcome == 'success'
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
           SKIP_SETUP: ${{ inputs.skip_setup }}
@@ -242,7 +257,41 @@ jobs:
           fi
           if [ -f "$RUNNER_TEMP/data.dbr" ]; then args+=(--data-ramdisk "$RUNNER_TEMP/data.dbr"); fi
           if [ "$SKIP_SETUP" = true ]; then args+=(--skip-setup); fi
+          if [ -n "$UNIXNU_CI_OS" ]; then args+=(--os "$UNIXNU_CI_OS"); fi
           ./unixnu build payload "${args[@]}"
+
+      - name: Pack built outputs
+        if: always() && steps.check.outcome == 'success'
+        env:
+          WORK: ${{ steps.check.outputs.work }}
+          PASS: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          rm -rf "$RUNNER_TEMP/out-upload"
+          mkdir -p "$RUNNER_TEMP/out-upload"
+          for sub in kernel payload package userdata; do
+            if [ -d "$WORK/$sub" ]; then
+              cp -R "$WORK/$sub" "$RUNNER_TEMP/out-upload/$sub"
+            fi
+          done
+          if [ -n "$(ls -A "$RUNNER_TEMP/out-upload")" ]; then
+            cd "$RUNNER_TEMP/out-upload"
+            if [ -n "$PASS" ]; then
+              zip -r -P "$PASS" "$RUNNER_TEMP/cheeseburger-outputs.zip" .
+            else
+              tar -czf "$RUNNER_TEMP/cheeseburger-outputs.tar.gz" .
+            fi
+          fi
+
+      - name: Upload built outputs
+        if: always() && steps.check.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unixnu-${{ steps.check.outputs.board }}-outputs-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/cheeseburger-outputs.zip
+            ${{ runner.temp }}/cheeseburger-outputs.tar.gz
+          if-no-files-found: ignore
+          retention-days: 1
 
       - name: Collect the text logs
         id: logs
@@ -252,18 +301,14 @@ jobs:
           BOARD: ${{ steps.check.outputs.board }}
           WORK: ${{ steps.check.outputs.work }}
         run: |
-          # Only *.log files are copied, with the secrets and the input URLs replaced. Kernels, payloads, disk images,
-          # kernelcaches and IPSW members are never uploaded: they derive from Apple software.
           python3 - <<'PY'
-          import os, re, shutil
+          import json, os, re, shutil
           from pathlib import Path
           source = Path(os.environ['WORK']) / 'logs'
           target = Path(os.environ['RUNNER_TEMP']) / 'public-logs'
           shutil.rmtree(target, ignore_errors=True)
           target.mkdir(parents=True)
-          event = Path(os.environ['GITHUB_EVENT_PATH']).read_text()
-          import json
-          inputs = json.loads(event).get('inputs', {})
+          inputs = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text()).get('inputs', {})
           secrets = [os.environ.get('UNIXNU_UNIQUE_CHIP_ID', ''), inputs.get('trust_cache_url', ''), inputs.get('data_seed_url', '')]
           secrets = [value for value in secrets if value]
           count = 0
@@ -294,62 +339,26 @@ jobs:
         env:
           BOARD: ${{ steps.check.outputs.board }}
           KERNEL: ${{ steps.kernel.outcome }}
+          PACKAGE: ${{ steps.package.outcome }}
           USERDATA: ${{ steps.userdata.outcome }}
           PAYLOAD: ${{ steps.payload.outcome }}
         run: |
           {
-            echo "## macOS build: ${BOARD:-unknown} (${DEFCONFIG}, ${STEPS})"
+            echo "## macOS build: ${BOARD:-unknown} (${DEFCONFIG}, ${STEPS}, ${UNIXNU_CI_OS:-default})"
             echo
             echo "| Step | Result |"
             echo "| --- | --- |"
             echo "| kernel | ${KERNEL:-skipped} |"
+            echo "| package | ${PACKAGE:-skipped} |"
             echo "| userdata | ${USERDATA:-skipped} |"
             echo "| payload | ${PAYLOAD:-skipped} |"
             echo
-            echo "This workflow only checks that the build works. It publishes text logs (7 days) and no images."
             xcodebuild -version | head -n 1
           } >> "$GITHUB_STEP_SUMMARY"
-          - name: Build package (EFI)
-        if: always() && steps.kernel.outcome == 'success'
-        continue-on-error: true
-        run: |
-          args=()
-          if [ -n "$UNIXNU_CI_OS" ]; then args+=(--os "$UNIXNU_CI_OS"); fi
-          ./unixnu build package "${args[@]}"
 
-      - name: Pack built outputs
-        if: always() && steps.check.outcome == 'success'
-        env:
-          WORK: ${{ steps.check.outputs.work }}
-          PASS: ${{ secrets.ARTIFACT_PASSWORD }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/out-upload"
-          for sub in kernel payload package userdata; do
-            if [ -d "$WORK/$sub" ]; then
-              cp -R "$WORK/$sub" "$RUNNER_TEMP/out-upload/$sub"
-            fi
-          done
-          # Если задан секрет ARTIFACT_PASSWORD — пакуем в зашифрованный zip,
-          # иначе просто архивируем tar.zst (так и userdata сожмётся в разы).
-          cd "$RUNNER_TEMP/out-upload"
-          if [ -n "$PASS" ]; then
-            zip -r -P "$PASS" "$RUNNER_TEMP/cheeseburger-outputs.zip" .
-          else
-            tar -I 'zstd -T0 -6' -cf "$RUNNER_TEMP/cheeseburger-outputs.tar.zst" .
-          fi
-
-      - name: Upload built outputs
-        if: always() && steps.check.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: unixnu-${{ steps.check.outputs.board }}-outputs-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/cheeseburger-outputs.zip
-            ${{ runner.temp }}/cheeseburger-outputs.tar.zst
-          if-no-files-found: warn
-          retention-days: 1
       - name: Remove proprietary inputs
         if: always()
         run: |
           rm -rf out/ipsw out/feeds device/.cache/firmware out/*/tree/.cache/firmware out/*/payload/data-skip-setup-* out/*/*/*/tree/.cache/firmware out/*/*/*/payload/data-skip-setup-*
-          rm -f "$RUNNER_TEMP/trustcache" "$RUNNER_TEMP/data.dbr" "$RUNNER_TEMP/data-grow.dbr"
+          rm -f "$RUNNER_TEMP/trustcache" "$RUNNER_TEMP/data.dbr" "$RUNNER_TEMP/data-grow.dbr" "$RUNNER_TEMP/cheeseburger-outputs.zip" "$RUNNER_TEMP/cheeseburger-outputs.tar.gz"
+          rm -rf "$RUNNER_TEMP/out-upload"
