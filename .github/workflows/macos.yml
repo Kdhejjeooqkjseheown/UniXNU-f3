@@ -309,7 +309,45 @@ jobs:
             echo "This workflow only checks that the build works. It publishes text logs (7 days) and no images."
             xcodebuild -version | head -n 1
           } >> "$GITHUB_STEP_SUMMARY"
+          - name: Build package (EFI)
+        if: always() && steps.kernel.outcome == 'success'
+        continue-on-error: true
+        run: |
+          args=()
+          if [ -n "$UNIXNU_CI_OS" ]; then args+=(--os "$UNIXNU_CI_OS"); fi
+          ./unixnu build package "${args[@]}"
 
+      - name: Pack built outputs
+        if: always() && steps.check.outcome == 'success'
+        env:
+          WORK: ${{ steps.check.outputs.work }}
+          PASS: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out-upload"
+          for sub in kernel payload package userdata; do
+            if [ -d "$WORK/$sub" ]; then
+              cp -R "$WORK/$sub" "$RUNNER_TEMP/out-upload/$sub"
+            fi
+          done
+          # Если задан секрет ARTIFACT_PASSWORD — пакуем в зашифрованный zip,
+          # иначе просто архивируем tar.zst (так и userdata сожмётся в разы).
+          cd "$RUNNER_TEMP/out-upload"
+          if [ -n "$PASS" ]; then
+            zip -r -P "$PASS" "$RUNNER_TEMP/cheeseburger-outputs.zip" .
+          else
+            tar -I 'zstd -T0 -6' -cf "$RUNNER_TEMP/cheeseburger-outputs.tar.zst" .
+          fi
+
+      - name: Upload built outputs
+        if: always() && steps.check.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-${{ steps.check.outputs.board }}-outputs-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/cheeseburger-outputs.zip
+            ${{ runner.temp }}/cheeseburger-outputs.tar.zst
+          if-no-files-found: warn
+          retention-days: 1
       - name: Remove proprietary inputs
         if: always()
         run: |
